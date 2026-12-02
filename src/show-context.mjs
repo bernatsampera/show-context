@@ -95,7 +95,7 @@ function readInfo(tool, home) {
   if (tool.name === 'Bash') {
     const command = firstString(input, ['command']);
     const shell = classifyShellCommand(command, {
-      description: firstString(input, ['description']), home
+      description: firstString(input, ['description']), home, cwd: tool.cwd
     });
     if (shell.kind === 'run') {
       return {
@@ -176,14 +176,22 @@ function distribute(events, growth) {
   }
 }
 
-function mergeSavedOutputs(reads) {
+function mergeSavedOutputs(reads, home) {
   const sources = new Map();
-  for (const read of reads) if (read.savedPath) sources.set(path.normalize(read.savedPath), read);
   const removed = new Set();
   for (const read of reads) {
+    if (read.savedPath) sources.set(path.normalize(read.savedPath), read);
     if (!read.loadedPath) continue;
     const source = sources.get(path.normalize(read.loadedPath));
     if (!source || source === read) continue;
+    // A later fetch of saved output is another occurrence. Keep the earlier
+    // preview intact so it can still be cited as it appeared at that point.
+    if (source.recordIndex !== read.recordIndex) {
+      Object.assign(read, { name: source.name, kind: source.kind, category: source.category,
+        location: source.location, loadedPath: source.loadedPath, sourceFiles: source.sourceFiles,
+        toolCwd: source.toolCwd });
+      continue;
+    }
     source.text = read.text;
     source.rawText = read.rawText;
     source.shellOutput = read.text;
@@ -195,9 +203,11 @@ function mergeSavedOutputs(reads) {
   }
   return reads.filter(read => !removed.has(read)).map(read => {
     const parsed = readLines(read.rawText ?? read.text);
+    const identities = summaryParts(read, home).map(source => source.key);
+    const sourceFile = read.sourceFiles?.length === 1 ? read.sourceFiles[0] : null;
     const file = {
       name: read.name,
-      path: read.loadedPath || read.location || read.name,
+      path: read.loadedPath || sourceFile?.sourcePath || sourceFile?.path || read.location || read.name,
       text: read.text,
       rawText: parsed.rawText,
       lineNumbers: parsed.lineNumbers,
@@ -205,7 +215,18 @@ function mergeSavedOutputs(reads) {
       toolUseIds: read.toolUseIds || []
     };
     const files = splitShellOutput(read, file);
-    const { savedPath, loadedPath, charCount, sourceFiles, shellOutput, ...publicRead } = read;
+    const paths = read.kind === 'file' ? fileReadPaths(read, home) : [];
+    for (const entry of files) {
+      const targetPath = files.length > 1 ? paths.find(filePath => filePath === entry.path)
+        : paths.length === 1 ? paths[0] : undefined;
+      if (targetPath) entry.targetPath = targetPath;
+      entry.sourceKey = files.length === 1 ? JSON.stringify(identities)
+        : entry.path === 'other output' ? JSON.stringify([read.toolUseIds[0], entry.name])
+        : JSON.stringify([`file\0${entry.path}\0`]);
+      entry.recordIndex = read.recordIndex;
+      entry.estimated = read.estimated || files.length > 1;
+    }
+    const { savedPath, loadedPath, charCount, sourceFiles, shellOutput, toolCwd, ...publicRead } = read;
     return { ...publicRead, files };
   });
 }
@@ -290,7 +311,9 @@ function anchoredShellParts(output, diskFiles) {
 }
 
 function splitShellOutput(read, fallback) {
-  const candidates = read.sourceFiles || [];
+  const candidates = (read.sourceFiles || []).map(file => ({
+    ...file, path: path.resolve(read.toolCwd || '/', file.path)
+  }));
   if (candidates.length < 2 || candidates.some(file => file.revision || /[$*?\[\]{}]/.test(file.path))) return [fallback];
   const diskFiles = candidates.map(file => ({ path: file.path, text: readSplitFile(file.path) }));
   if (diskFiles.some(file => !file.text?.trim())) return [fallback];
@@ -329,7 +352,8 @@ function groupFiles(reads) {
       continue;
     }
     let end = index + 1;
-    while (end < reads.length && reads[end].category === 'File' && reads[end].location === first.location) end += 1;
+    while (end < reads.length && reads[end].category === 'File' && reads[end].location === first.location
+      && reads[end].readGroup === first.readGroup && reads[end].turnIndex === first.turnIndex) end += 1;
     const group = reads.slice(index, end);
     if (group.length === 1) {
       result.push(first);
@@ -368,12 +392,32 @@ function toolPresentation(tool, result, source, home) {
     argument: argument.slice(0, 240),
     input,
     result: result ? conversationText(result.content) : '',
-    size: file?.size || read?.size || 0,
+    size: file?.size ?? read?.size ?? 0,
+    estimated: file?.estimated ?? read?.estimated ?? false,
     isRead: Boolean(read)
   };
 }
 
-function buildConversation(records, reads, home) {
+function isCompaction(record) {
+  return record.type === 'compact_boundary' || (record.type === 'system' && record.subtype === 'compact_boundary')
+    || (record.type === 'attachment' && record.attachment?.type === 'compact_boundary');
+}
+
+function isSyntheticReply(record) {
+  return record.isApiErrorMessage || record.message?.model === '<synthetic>';
+}
+
+function userPromptText(record) {
+  if (record.isMeta || record.isCompactSummary) return '';
+  return blocksOf(record).filter(block => block?.type !== 'tool_result')
+    .map(conversationText).map(value => value.trim()).filter(value => value
+      && !/^<system-reminder>[\s\S]*<\/system-reminder>$/i.test(value)
+      && !/^<(?:command-|local-command-)/i.test(value) && !/<command-(?:name|message|args)>/i.test(value)
+      && !/^\[Request interrupted by user(?: for tool use)?\]$/i.test(value)
+      && !/(?:^|\n)Base directory for this skill:/.test(value)).join('\n\n');
+}
+
+function buildConversation(records, reads, home, timeline) {
   const readByTool = new Map();
   for (const read of reads) {
     for (const file of read.files || []) {
@@ -390,19 +434,19 @@ function buildConversation(records, reads, home) {
   }
   const items = [];
   let messageIndex = 0;
-  for (const record of records) {
+  const readsByTurn = Map.groupBy(reads, read => read.turnIndex);
+  const responses = new Map();
+  const stopReasons = new Map();
+  for (const [recordIndex, record] of records.entries()) {
     if (record.isSidechain === true) continue;
-    if (record.type === 'compact_boundary') {
-      items.push({ type: 'compact' });
+    const { turnIndex, scopeIndex } = timeline[recordIndex];
+    if (isCompaction(record)) {
+      items.push({ type: 'compact', recordIndex, turnIndex });
       continue;
     }
     if (record.type === 'user') {
-      const text = blocksOf(record).filter(block => block?.type !== 'tool_result')
-        .map(conversationText).map(value => value.trim()).filter(value => value
-          && !/^<system-reminder>[\s\S]*<\/system-reminder>$/i.test(value)
-          && !/^<(?:command-|local-command-)/i.test(value)
-          && !/<command-(?:name|message|args)>/i.test(value)).join('\n\n');
-      if (text) items.push({ type: 'message', role: 'user', text, messageIndex: messageIndex++ });
+      const text = userPromptText(record);
+      if (text) items.push({ type: 'message', role: 'user', text, messageIndex: messageIndex++, recordIndex, turnIndex });
       continue;
     }
     if (record.type !== 'assistant') continue;
@@ -412,24 +456,43 @@ function buildConversation(records, reads, home) {
       const tool = { id: block.id, name: block.name || '', input: block.input || {} };
       return toolPresentation(tool, results.get(block.id), readByTool.get(block.id), home);
     });
-    if (text || calls.length) {
-      items.push({ type: 'message', role: 'assistant', text, tools: calls, messageIndex: messageIndex++ });
+    const responseId = record.message?.id || record.uuid || recordIndex;
+    if (Object.hasOwn(record.message || {}, 'stop_reason')) stopReasons.set(responseId, record.message.stop_reason);
+    let item = responses.get(responseId);
+    if (!item) {
+      if (!text && !calls.length) continue;
+      item = { type: 'message', role: 'assistant', text: '', tools: [], messageIndex: messageIndex++,
+        recordIndex, scopeIndex, turnIndex };
+      responses.set(responseId, item);
+      items.push(item);
     }
+    if (text) item.text = text.startsWith(item.text) ? text : `${item.text}\n\n${text}`;
+    for (const call of calls) if (!item.tools.some(tool => tool.id === call.id)) item.tools.push(call);
+    item.isAnswer = Boolean(item.text && !item.tools.length && !isSyntheticReply(record)
+      && (!stopReasons.has(responseId) || ['end_turn', 'stop_sequence'].includes(stopReasons.get(responseId))));
+    if (text && !item.readRefs) item.readRefs = (readsByTurn.get(turnIndex) || [])
+      .filter(row => row.files.every(file => file.recordIndex < scopeIndex)).map(row => row.ref);
   }
   return items;
 }
 
-export function parseTranscript(source, options = {}) {
+function parseRecords(source, { allowUnfinishedRow = false } = {}) {
   if (!source.trim()) throw new Error('transcript is empty');
   const records = [];
-  for (const [index, line] of source.split('\n').entries()) {
+  const lines = source.split('\n');
+  for (const [index, line] of lines.entries()) {
     if (!line.trim()) continue;
     try { records.push(JSON.parse(line)); }
-    catch { throw new Error(`cannot read transcript line ${index + 1}`); }
+    catch {
+      if (allowUnfinishedRow && index === lines.length - 1) break;
+      throw new Error(`cannot read transcript line ${index + 1}`);
+    }
   }
   if (!records.length) throw new Error('transcript is empty');
+  return records;
+}
 
-  const home = options.home || process.env.HOME || '';
+function collectReads(records, { home }) {
   const tools = new Map();
   const toolUseSeen = new Set();
   const usageSeen = new Set();
@@ -439,6 +502,12 @@ export function parseTranscript(source, options = {}) {
   let startLoadTokens = 0;
   let promptIndex = -1;
   const waitingSkills = [];
+  const timeline = [];
+  const compactions = [];
+  const responseStarts = new Map();
+  let readGroup = 0;
+  let recordIndex = 0;
+  let cwd = '';
 
   const addRead = (tool, rawText, result = {}) => {
     const info = readInfo(tool, home);
@@ -451,13 +520,10 @@ export function parseTranscript(source, options = {}) {
     const resultChars = rawText.length || JSON.stringify(result.content ?? '').length;
     const event = {
       ...info, tool: tool.name, size: 0, estimated: false, text, rawText: image ? text : parsed.rawText,
-      promptIndex: tool.promptIndex, charCount: Math.max(1, resultChars),
-      savedPath, loadedPath: inputPath, toolUseIds: [tool.id],
-      // Relative paths in a command are relative to the session's folder, not to this process.
-      ...(info.sourceFiles?.length > 1 ? {
-        shellOutput: rawText,
-        sourceFiles: info.sourceFiles.map(file => ({ ...file, path: path.resolve(tool.cwd || '/', file.path) }))
-      } : {}),
+      promptIndex: tool.promptIndex, turnIndex: tool.promptIndex, recordIndex, readGroup,
+      charCount: Math.max(1, resultChars),
+      savedPath, loadedPath: inputPath, toolCwd: tool.cwd, toolUseIds: [tool.id],
+      ...(info.sourceFiles?.length > 1 ? { shellOutput: rawText } : {}),
       ...(info.kind === 'run' ? { discard: true } : {})
     };
     if (result.isError && !event.discard) return;
@@ -465,11 +531,28 @@ export function parseTranscript(source, options = {}) {
     pending.push(event);
   };
 
-  for (const record of records) {
+  for (const [index, record] of records.entries()) {
+    recordIndex = index;
     if (record.isSidechain === true) continue;
+    cwd = record.cwd || record.attachment?.snapshot?.workingDirectory || cwd;
+    if (record.type === 'user' && userPromptText(record)) {
+      promptIndex += 1;
+      readGroup += 1;
+    }
+    if (record.type === 'assistant') promptIndex = Math.max(0, promptIndex);
+    timeline[index] = { turnIndex: promptIndex, scopeIndex: index };
+    if (isCompaction(record)) {
+      readGroup += 1;
+      compactions.push({ recordIndex: index });
+      continue;
+    }
     if (record.type === 'assistant') {
-      const messageId = record.message?.id || record.uuid;
-      if (record.message?.usage && messageId && !usageSeen.has(messageId)) {
+      const messageId = record.message?.id || record.uuid || index;
+      if (!responseStarts.has(messageId)) responseStarts.set(messageId, index);
+      timeline[index].scopeIndex = responseStarts.get(messageId);
+      const content = blocksOf(record);
+      if (content.some(block => block?.type === 'text' && block.text?.trim())) readGroup += 1;
+      if (record.message?.usage && !usageSeen.has(messageId)) {
         usageSeen.add(messageId);
         const currentTotal = totalUsage(record.message.usage);
         if (previousTotal == null) startLoadTokens = currentTotal;
@@ -477,10 +560,13 @@ export function parseTranscript(source, options = {}) {
         pending = [];
         previousTotal = currentTotal;
       }
-      for (const block of blocksOf(record)) {
+      for (const block of content) {
         if (block?.type !== 'tool_use' || !block.id || toolUseSeen.has(block.id)) continue;
         toolUseSeen.add(block.id);
-        const tool = { id: block.id, name: block.name || '', input: block.input || {}, promptIndex, cwd: record.cwd || '' };
+        const tool = {
+          id: block.id, name: block.name || '', input: block.input || {}, promptIndex,
+          cwd
+        };
         tools.set(block.id, tool);
         if (tool.name === 'Skill') waitingSkills.push(tool);
       }
@@ -491,23 +577,30 @@ export function parseTranscript(source, options = {}) {
     const plainText = blocks.filter(block => block?.type !== 'tool_result').map(textOf).filter(Boolean).join('\n');
     const skillBody = plainText.match(/(?:^|\n)(Base directory for this skill:[\s\S]*)/)?.[1];
     if (skillBody && waitingSkills.length) addRead(waitingSkills.shift(), skillBody);
-    const hasUserPrompt = plainText.trim() && !skillBody && !/^<system-reminder>/i.test(plainText.trim());
-    if (hasUserPrompt) promptIndex += 1;
     for (const block of blocks) {
       if (block?.type !== 'tool_result') continue;
       const tool = tools.get(block.tool_use_id);
       if (!tool || tool.name === 'Skill') continue;
-      addRead(tool, textOf(block.content), { content: block.content, isError: block.is_error === true });
+      addRead(record.cwd ? { ...tool, cwd: record.cwd } : tool, textOf(block.content),
+        { content: block.content, isError: block.is_error === true });
     }
   }
 
-  const enteredReads = reads.filter(read => read.size != null && !pending.includes(read));
-  const merged = groupFiles(mergeSavedOutputs(enteredReads).filter(read => !read.discard));
+  return { reads, startLoadTokens, compactions, timeline };
+}
+
+export function parseTranscript(source, options = {}) {
+  const records = transcriptRecords(source, options);
+  const home = options.home || process.env.HOME || '';
+  const { reads, startLoadTokens, compactions, timeline } = collectReads(records, { home });
+  const readTargets = options.includeReadTargets ? transcriptReadTargets(records, reads, home) : null;
+  const merged = groupFiles(mergeSavedOutputs(reads.filter(read => !read.discard), home));
   merged.forEach((read, index) => {
     read.ref = `r${index}`;
     read.files.forEach((file, fileIndex) => {
       file.ref = read.files.length === 1 ? read.ref : `${read.ref}.${fileIndex + 1}`;
     });
+    delete read.readGroup;
   });
   const startLoad = buildStartLoad(records, startLoadTokens, { home });
   const cwd = records.find(record => record.cwd)?.cwd
@@ -519,8 +612,91 @@ export function parseTranscript(source, options = {}) {
     cwd,
     startLoadTokens,
     startLoad,
+    compactions,
     totalReadTokens: merged.reduce((sum, read) => sum + read.size, 0),
     reads: merged,
-    conversation: buildConversation(records, merged, home)
+    conversation: buildConversation(records, merged, home, timeline),
+    ...(readTargets ? { readTargets } : {})
   };
+}
+
+function transcriptRecords(source, options) {
+  const records = parseRecords(source, options);
+  return options.agentId
+    ? records.map(record => ({ ...record, isSidechain: false }))
+    : records;
+}
+
+function fileReadPaths(read, home) {
+  const sources = read.sourceFiles?.length ? read.sourceFiles : [{ path: read.loadedPath }];
+  return [...new Set(sources.filter(file => file.path && !file.revision)
+    .map(file => absoluteFilePath(file.sourcePath || file.path, read.toolCwd, home)))];
+}
+
+function transcriptReadTargets(records, reads, home) {
+  return reads.filter(read => read.kind === 'file').flatMap(read => {
+    const record = records[read.recordIndex];
+    return fileReadPaths(read, home).map(filePath => ({
+      path: filePath,
+      toolUseId: read.toolUseIds[0],
+      at: record.timestamp,
+      recordId: record.uuid,
+      resultIndex: read.recordIndex
+    }));
+  });
+}
+
+export function resolveReadTarget(model, candidates, target) {
+  const wanted = path.normalize(target.path);
+  const time = target.at != null ? recordTimestamp({ timestamp: target.at }) : null;
+  const matches = candidates.filter(candidate => candidate.path === wanted
+    && (!target.toolUseId || candidate.toolUseId === target.toolUseId)
+    && (!target.recordId || candidate.recordId === target.recordId)
+    && (target.at == null || (time != null && recordTimestamp({ timestamp: candidate.at }) === time)));
+  if (matches.length !== 1) return null;
+  const match = matches[0];
+  const messages = model.conversation.filter(item => item.tools?.some(tool => tool.id === match.toolUseId));
+  if (messages.length !== 1) return null;
+  const message = messages[0];
+  const ids = new Set(message.tools.map(tool => tool.id));
+  const reads = model.reads.filter(read => read.toolUseIds.some(id => ids.has(id)));
+  const files = reads.flatMap(read => read.files).filter(file => file.targetPath === wanted
+    && file.recordIndex === match.resultIndex && file.toolUseIds.includes(match.toolUseId));
+  if (files.length !== 1 && candidates.some(candidate =>
+    candidate.toolUseId === match.toolUseId && candidate.resultIndex !== match.resultIndex)) return null;
+  return {
+    messageIndex: message.messageIndex,
+    toolUseId: match.toolUseId,
+    readRefs: reads.map(read => read.ref),
+    fileRef: files.length === 1 ? files[0].ref : null,
+    ...(files.length === 1 ? {} : { combinedPath: wanted })
+  };
+}
+
+function recordTimestamp(record) {
+  if (typeof record.timestamp === 'number') return record.timestamp;
+  const value = Date.parse(record.timestamp || '');
+  return Number.isFinite(value) ? value : null;
+}
+
+function absoluteFilePath(filePath, cwd, home) {
+  if (home && filePath === '~') return path.resolve(home);
+  if (home && /^~[\\/]/.test(filePath)) return path.resolve(home, filePath.slice(2));
+  return path.resolve(cwd || '/', filePath);
+}
+
+function summaryParts(read, home) {
+  if (read.kind !== 'file') {
+    const name = read.kind === 'web' ? (webHost(read.name) || read.location || read.name) : read.name;
+    return [{ key: `${read.kind}\0${read.name}\0${read.location}`, name }];
+  }
+  const files = read.sourceFiles?.length ? read.sourceFiles : [{ path: read.loadedPath }];
+  const parts = new Map();
+  for (const file of files) {
+    const cwd = file.repoCwd ? absoluteFilePath(file.repoCwd, read.toolCwd, home) : read.toolCwd;
+    const filePath = absoluteFilePath(file.sourcePath || file.path, cwd, home);
+    const key = `file\0${filePath}\0${file.revision || ''}`;
+    parts.set(key, { key, name: file.path ? path.basename(filePath) : read.name });
+  }
+  return [...parts.values()];
 }

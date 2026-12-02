@@ -1356,3 +1356,46 @@ aside .amount input {
     font-size: 20px;
   }
 }
+
+#whole-session { margin-bottom: 18px; }
+.focused-conversation > :not(.focused),
+.focused-conversation .view-reads,
+.mode-split #turn-reads { display: none; }
+.view-reads { margin-top: 6px; }
+#turn-reads h2 {
+  margin: 20px 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+#turn-reads .read-linked > summary {
+  border-inline-start: 3px solid var(--file);
+  font-weight: 650;
+  padding-inline-start: 10px;
+}
+.combined-read p { color: var(--muted); }
+.combined-read pre { max-height: 360px; overflow: auto; }
+.source-list > details { border-top: 1px solid var(--hair); }
+.source-list summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 40px;
+  padding: 6px 8px;
+  cursor: pointer;
+  list-style: none;
+}
+.source-list details[open] > summary, .source-list summary:hover { background: var(--card); }
+.source-list summary::-webkit-details-marker { display: none; }
+.source-list summary::before { content: '▸'; color: var(--faint); }
+.source-list details[open] > summary::before { content: '▾'; }
+.source-list summary svg { flex: 0 0 14px; height: 14px; color: var(--c); }
+.source-name { overflow-wrap: anywhere; }
+.source-list .size { margin-left: auto; white-space: nowrap; }
+.source-list details details { margin-left: 20px; }
+.source-list .viewer { margin: 6px 0 12px; }
+.workspace-transcript > header h1,
+.workspace-transcript > header .theme { display: none; }
+.workspace-transcript > header { border-top: 0; }
+
+[hidden] { display: none !important; }
+#whole-session, .view-reads { cursor: pointer; }

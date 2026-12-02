@@ -8,7 +8,7 @@ function safeJson(value) {
 }
 
 export function renderShowContextPage(model, options = {}) {
-  const data = { ...model, live: options.live === true };
+  const data = { ...model, live: options.live === true, revision: options.revision, workspaceParent: options.workspaceParent };
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
@@ -18,7 +18,7 @@ export function renderShowContextPage(model, options = {}) {
 <style>
 ${css}</style>
 </head>
-<body class="mode-context">
+<body class="mode-context${data.workspaceParent ? ' workspace-transcript' : ''}">
 <header>
   <h1>What Claude read<span id="total"></span></h1>
   <div class="modes" role="group" aria-label="View">
@@ -29,7 +29,13 @@ ${css}</style>
   <button class="theme" id="theme" type="button">Dark theme</button>
 </header>
 <div class="app">
-  <section class="pane" id="conv-pane"><div class="inner" id="conv"></div></section>
+  <section class="pane" id="conv-pane" aria-label="Conversation"><div class="inner">
+    <button type="button" class="action" id="whole-session" hidden>Whole session</button>
+    <p id="read-link-status" role="status" hidden>This ${data.workspaceParent && Object.hasOwn(data, 'messageFocus') ? 'message' : 'read'} could not be found in the saved transcript.</p>
+    <div id="conv"></div>
+    <div id="turn-reads" hidden></div>
+    <p class="hint">${data.live ? 'Select text in an answer or tool call to ask Claude about it.' : 'To ask Claude about a passage, open this session with show-context without --static.'}</p>
+  </div></section>
   <section class="pane" id="reads-pane"><div class="inner"><div class="stack" id="stack"></div></div></section>
 </div>
 <aside id="filter-panel">

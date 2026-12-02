@@ -117,7 +117,8 @@ function addPart(parts, key, name, detail, text, extra = {}) {
 
 export function buildStartLoad(records, total, options = {}) {
   const firstAssistant = records.findIndex(record => record.type === 'assistant' && record.isSidechain !== true);
-  const initial = firstAssistant < 0 ? records : records.slice(0, firstAssistant);
+  const initial = records.slice(0, firstAssistant < 0 ? records.length : firstAssistant)
+    .filter(record => record.isSidechain !== true);
   const home = options.home || process.env.HOME || '';
   const environment = initial.find(record => record.type === 'attachment' && record.attachment?.type === 'environment');
   const cwd = environment?.attachment?.snapshot?.workingDirectory || '';

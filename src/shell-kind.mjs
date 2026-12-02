@@ -269,6 +269,7 @@ export function classifyShellCommand(command, options = {}) {
   const description = options.description || command.split('\n')[0].trim().slice(0, 60);
   const firstLine = command.split('\n')[0].trim().slice(0, 120);
   let cwd = '';
+  let sourceCwd = options.cwd || '/';
   let strongest = 'run';
   let sawProgram = false;
   let sawAction = false;
@@ -279,6 +280,7 @@ export function classifyShellCommand(command, options = {}) {
     words = removePrefixes(words);
     if (words[0] === 'cd' && words[1]) {
       cwd = resolvePath(words[1], cwd, home);
+      sourceCwd = resolvePath(words[1], sourceCwd, home);
       words = words.slice(2);
       if (!words.length) continue;
     }
@@ -300,7 +302,7 @@ export function classifyShellCommand(command, options = {}) {
           const revision = object.slice(0, marker);
           const filePath = object.slice(marker + 1);
           const repo = displayPath(cwd || '.', home);
-          files.push({ path: filePath, revision, location: `${repo} @ ${revision}` });
+          files.push({ path: filePath, revision, repoCwd: sourceCwd, location: `${repo} @ ${revision}` });
           segmentKind = 'file';
         }
       } else if (EXPLORE_GIT_SUBCOMMANDS.has(git.name)) {
@@ -313,7 +315,10 @@ export function classifyShellCommand(command, options = {}) {
       if (arguments_.length) {
         for (const argument of arguments_) {
           const resolved = resolvePath(argument, cwd, home);
-          files.push({ path: resolved, location: displayPath(path.dirname(resolved), home) });
+          files.push({
+            path: resolved, sourcePath: resolvePath(argument, sourceCwd, home),
+            location: displayPath(path.dirname(resolved), home)
+          });
         }
         segmentKind = 'file';
       }

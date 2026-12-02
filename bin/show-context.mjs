@@ -90,14 +90,37 @@ async function selectSession(root, idArgument) {
   return { session: matches[0], guessed: true };
 }
 
+function parseArguments(args) {
+  const values = { positional: [] };
+  const flags = new Set(['--no-open', '--static', '--no-file']);
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index];
+    if (argument === '--transcript') {
+      if (!args[index + 1] || args[index + 1].startsWith('-')) throw new Error('missing value for --transcript');
+      values.transcript = args[++index];
+    } else if (flags.has(argument)) values[argument.slice(2).replaceAll('-', '_')] = true;
+    else if (argument.startsWith('-')) throw new Error(`unknown flag: ${argument}. Use --help for help.`);
+    else values.positional.push(argument);
+  }
+  if (values.positional.length > 1) {
+    throw new Error('usage: show-context [session-id-or-prefix] [--no-open] [--static]');
+  }
+  if (values.transcript && values.positional.length) throw new Error('--transcript cannot be combined with a session id');
+  if (values.no_file && values.static) throw new Error('--no-file is only valid with the live server');
+  return values;
+}
+
+function explicitSession(file) {
+  const resolved = path.resolve(file);
+  return { id: path.basename(resolved, '.jsonl'), file: resolved, project: '', mtimeMs: 0 };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args[0] === '--serve') {
     const [, transcript, sessionId] = args;
-    const source = await readFile(transcript, 'utf8');
-    const model = parseTranscript(source, { sessionId, home: os.homedir() });
-    const html = renderShowContextPage(model, { live: true });
-    const { url } = await startServer({ model, html });
+    const { url } = await startServer({ transcript, sessionId, workspaceParent: process.env.SHOW_CONTEXT_WORKSPACE_PARENT,
+      workspaceMessage: process.env.SHOW_CONTEXT_WORKSPACE_MESSAGE });
     process.stdout.write(`${url}\n`);
     return;
   }
@@ -109,28 +132,25 @@ async function main() {
     process.stdout.write(`${packageJson.version}\n`);
     return;
   }
-  const flags = new Set(['--no-open', '--static']);
-  const unknownFlag = args.find(argument => argument.startsWith('-') && !flags.has(argument));
-  if (unknownFlag) throw new Error(`unknown flag: ${unknownFlag}. Use --help for help.`);
-  const noOpen = args.includes('--no-open');
-  const staticOnly = args.includes('--static');
-  const positional = args.filter(argument => !flags.has(argument));
-  if (positional.length > 1) {
-    throw new Error('usage: show-context [session-id-or-prefix] [--no-open] [--static]');
-  }
-  const { session, guessed } = await selectSession(projectsRoot(), positional[0]);
+  const options = parseArguments(args);
+  const { session, guessed } = options.transcript
+    ? { session: explicitSession(options.transcript), guessed: false }
+    : await selectSession(projectsRoot(), options.positional[0]);
   let source;
   try { source = await readFile(session.file, 'utf8'); }
   catch { throw new Error(`cannot read transcript: ${session.id}`); }
-  const model = parseTranscript(source, { sessionId: session.id, home: os.homedir() });
-  const html = renderShowContextPage(model);
+  const model = parseTranscript(source, {
+    sessionId: session.id, home: os.homedir(), allowUnfinishedRow: !options.static
+  });
   const output = path.resolve(
     process.env.SHOW_CONTEXT_OUT || path.join(os.homedir(), '.cache/show-context/show-context.html')
   );
-  await mkdir(path.dirname(output), { recursive: true, mode: 0o700 });
-  await writeFile(output, html, { mode: 0o600 });
+  if (!options.no_file) {
+    await mkdir(path.dirname(output), { recursive: true, mode: 0o700 });
+    await writeFile(output, renderShowContextPage(model), { mode: 0o600 });
+  }
   let target = output;
-  if (!staticOnly) {
+  if (!options.static) {
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--serve', session.file, session.id], {
       detached: true,
       env: process.env,
@@ -151,7 +171,7 @@ async function main() {
     child.stdout.destroy();
     child.unref();
   }
-  if (!noOpen) await runFile('open', [target]);
+  if (!options.no_open) await runFile('open', [target]);
   const note = guessed ? ' · guessed: newest session in this folder' : '';
   console.log(
     `show-context: ${model.reads.length} reads, ${model.totalReadTokens} tokens` +

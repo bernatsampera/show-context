@@ -30,6 +30,8 @@ const ICON = {
 };
 const LABEL = { file: 'File', explore: 'Explore', mcp: 'MCP', skill: 'Skill', web: 'Web' };
 const fmt = value => (value >= 1000 ? `${(value / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(value));
+const sizeLabel = item => item.unmeasured || item.size == null
+  ? 'Size unknown' : `${item.estimated ? '~' : ''}${fmt(item.size)}`;
 const esc = value =>
   String(value).replace(
     /[&<>"]/g,
@@ -59,27 +61,37 @@ const store = {
 let frame = 0;
 
 const ALL = new Map();
-for (const part of DATA.startLoad.parts) {
-  ALL.set(part.ref, { ...part, kind: 'start' });
-  for (const item of part.items || []) ALL.set(item.ref, { ...item, kind: 'start' });
+const readByRef = new Map();
+function indexSources() {
+  ALL.clear();
+  readByRef.clear();
+  for (const part of DATA.startLoad.parts) {
+    ALL.set(part.ref, { ...part, kind: 'start' });
+    for (const item of part.items || []) ALL.set(item.ref, { ...item, kind: 'start' });
+  }
+  for (const read of DATA.reads) {
+    ALL.set(read.ref, read);
+    readByRef.set(read.ref, read);
+    for (const file of read.files || []) ALL.set(file.ref, { ...file, kind: read.kind, rowRef: read.ref });
+  }
+  $('total').textContent = `${DATA.reads.length} reads · ${fmt(DATA.totalReadTokens)} tokens`;
 }
-for (const read of DATA.reads) {
-  ALL.set(read.ref, read);
-  for (const file of read.files || []) ALL.set(file.ref, { ...file, kind: read.kind, rowRef: read.ref });
-}
+indexSources();
 
 const themeButton = $('theme');
-function setTheme(theme) {
+// ?theme=dark or ?theme=light in the address picks the theme for this visit only, so it is not saved.
+const themeQuery = new URLSearchParams(location.search).get('theme');
+const askedTheme = themeQuery === 'dark' || themeQuery === 'light' ? themeQuery : null;
+function setTheme(theme, save = true) {
   document.documentElement.dataset.theme = theme;
   themeButton.textContent = theme === 'dark' ? 'Light theme' : 'Dark theme';
-  store.set('show-context-theme', theme);
+  if (save) store.set('show-context-theme', theme);
   redraw();
 }
-setTheme(store.get('show-context-theme') === 'dark' ? 'dark' : 'light');
+setTheme(askedTheme || (store.get('show-context-theme') === 'dark' ? 'dark' : 'light'), !askedTheme);
 themeButton.addEventListener('click', () =>
   setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark')
 );
-$('total').textContent = `${DATA.reads.length} reads · ${fmt(DATA.totalReadTokens)} tokens`;
 $('legend').innerHTML = Object.keys(LABEL)
   .map(
     key => `<span><span style="color:var(--${key});display:inline-flex">${ICON[key]}</span>${LABEL[key]}</span>`
@@ -202,34 +214,34 @@ function renderMarkdown(source) {
 }
 
 const conv = $('conv');
-conv.innerHTML =
-  DATA.conversation
-    .map(item => {
-      if (item.type === 'compact') return '<div class="compact">Conversation compacted</div>';
-      const tools = (item.tools || [])
-        .map(tool => {
-          const text = tool.isRead
-            ? ALL.get(tool.ref)?.text || tool.result
-            : `${JSON.stringify(tool.input, null, 2)}${tool.result ? `\n\nResult:\n${tool.result}` : ''}`;
-          const size = tool.isRead ? `<span class="tk">${fmt(tool.size)}</span>` : '';
-          const content = esc(text.slice(0, 4000)) + (text.length > 4000 ? '\n\n[truncated]' : '');
-          return [
-            `<details class="tool" data-tool-use-id="${esc(tool.id)}" data-ref="${esc(tool.ref)}"`,
-            ` data-row-ref="${esc(tool.rowRef || tool.ref)}"`,
-            ` style="--c:var(--${tool.kind})">`,
-            `<summary>${ICON[tool.kind] || ICON.run}<span class="verb">${esc(tool.verb)}</span>`,
-            `<span class="arg">${esc(tool.argument)}</span>${size}</summary>`,
-            `<pre>${content}</pre></details>`
-          ].join('');
-        })
-        .join('');
-      return `<div class="msg ${item.role}" data-msg="${item.messageIndex}">
-        <div class="who"><b>${item.role === 'user' ? 'You' : 'Claude'}</b></div>
-        <div class="text">${renderMarkdown(item.text)}</div>
-        ${tools ? `<div class="tools">${tools}</div>` : ''}
-      </div>`;
+function messageHtml(item) {
+  if (item.type === 'compact') return '<div class="compact">Conversation compacted</div>';
+  const tools = (item.tools || [])
+    .map(tool => {
+      const text = tool.isRead
+        ? ALL.get(tool.ref)?.text || tool.result
+        : `${JSON.stringify(tool.input, null, 2)}${tool.result ? `\n\nResult:\n${tool.result}` : ''}`;
+      const size = tool.isRead ? `<span class="tk">${sizeLabel(ALL.get(tool.ref) || tool)}</span>` : '';
+      const content = esc(text.slice(0, 4000)) + (text.length > 4000 ? '\n\n[truncated]' : '');
+      return [
+        `<details class="tool" data-tool-use-id="${esc(tool.id)}" data-ref="${esc(tool.ref)}"`,
+        ` data-row-ref="${esc(tool.rowRef || tool.ref)}"`,
+        ` style="--c:var(--${tool.kind})">`,
+        `<summary>${ICON[tool.kind] || ICON.run}<span class="verb">${esc(tool.verb)}</span>`,
+        `<span class="arg">${esc(tool.argument)}</span>${size}</summary>`,
+        `<pre>${content}</pre></details>`
+      ].join('');
     })
-    .join('') + '<p class="hint">Select text in a Claude message or tool call to ask about its source.</p>';
+    .join('');
+  return `<div class="msg ${item.role}" data-msg="${item.messageIndex}">
+    <div class="who"><b>${DATA.agentId ? (item.role === 'user' ? 'Task' : 'Subagent')
+      : (item.role === 'user' ? 'You' : 'Claude')}</b></div>
+    <div class="text">${renderMarkdown(item.text)}</div>
+    ${tools ? `<div class="tools">${tools}</div>` : ''}
+    ${item.role === 'assistant' && item.text ? `<button class="action view-reads" type="button" data-view-reads="${item.messageIndex}">View reads</button>` : ''}
+  </div>`;
+}
+conv.innerHTML = DATA.conversation.map(messageHtml).join('');
 
 const startRows = DATA.startLoad.parts.flatMap(part => [
   {
@@ -281,6 +293,8 @@ const openKeys = new Set();
 const viewerStates = new Map();
 let forceRefs = new Set();
 let answer = null;
+let focusedMessage = null;
+let conversationScroll = 0;
 function onActivate(element, action) {
   element.addEventListener('click', action);
   element.addEventListener('keydown', event => {
@@ -386,6 +400,11 @@ function renderViewer(detail, row, read, key, fileRef, targetLine, requestedView
   detail.querySelector('.viewer-close').onclick = event => {
     event.stopPropagation();
     viewerStates.delete(key);
+    if (row.tagName === 'DETAILS') {
+      row.open = false;
+      row.querySelector('summary').focus();
+      return;
+    }
     if (row.classList.contains('cited')) {
       detail.replaceChildren();
       redraw();
@@ -536,6 +555,91 @@ function readRow(read, running) {
 function visible(entry) {
   return entry.size >= min || forceRefs.has(entry.ref);
 }
+function groupSources(reads) {
+  const groups = new Map();
+  for (const read of reads) {
+    for (const file of read.files) {
+      const key = file.sourceKey;
+      const group = groups.get(key) || { file, kind: read.kind, size: 0, unknown: 0, entries: [] };
+      if (file.unmeasured || file.size == null) group.unknown += 1;
+      else group.size += file.size;
+      group.estimated ||= file.estimated;
+      group.entries.push({ read, file });
+      groups.set(key, group);
+    }
+  }
+  return [...groups.values()].sort((a, b) => b.size - a.size || a.file.name.localeCompare(b.file.name));
+}
+function sourceSize(group) {
+  if (group.unknown === group.entries.length) return 'Size unknown';
+  return `${sizeLabel(group)}${group.unknown ? '+' : ''}`;
+}
+function sourceList(target, groups, selectedRef) {
+  const list = document.createElement('div');
+  list.className = 'source-list';
+  const names = new Set();
+  const repeatedNames = new Set();
+  for (const { file } of groups) {
+    if (names.has(file.name)) repeatedNames.add(file.name);
+    names.add(file.name);
+  }
+  for (const group of groups) {
+    const section = document.createElement('details');
+    const groupKey = `${target.id}:source:${group.file.ref}`;
+    const repeated = group.entries.length > 1;
+    const selected = group.entries.some(entry => entry.file.ref === selectedRef);
+    if (selected && !repeated) section.classList.add('read-linked');
+    section.dataset.source = group.file.ref;
+    section.style.setProperty('--c', `var(--${group.kind})`);
+    const label = repeatedNames.has(group.file.name) ? group.file.path || group.file.name : group.file.name;
+    section.innerHTML = `<summary title="${esc(group.file.path || group.file.name)}">
+      ${ICON[group.kind]}<span class="source-name">${esc(label)}</span>
+      ${repeated ? `<span class="occurrence-count">${group.entries.length} reads</span>` : ''}
+      <span class="size">${sourceSize(group)}</span></summary>`;
+    function showFile(holder, { read, file }) {
+      const key = `${target.id}-${file.ref}`;
+      const detail = document.createElement('div');
+      holder.append(detail);
+      renderViewer(detail, holder, { ...read, files: [file] }, key, file.ref);
+    }
+    const populate = () => {
+      if (!section.open || section.children.length > 1) return;
+      if (!repeated) {
+        showFile(section, group.entries[0]);
+        return;
+      }
+      for (const [index, entry] of group.entries.entries()) {
+        const occurrence = document.createElement('details');
+        occurrence.dataset.occurrence = entry.file.ref;
+        const selectedOccurrence = entry.file.ref === selectedRef;
+        if (selectedOccurrence) occurrence.classList.add('read-linked');
+        const turn = target.id === 'stack' ? ` · Turn ${entry.read.turnIndex + 1}` : '';
+        occurrence.innerHTML = `<summary>Read ${index + 1}${turn}<span class="size">${sizeLabel(entry.file)}</span></summary>`;
+        const key = `${groupKey}:${entry.file.ref}`;
+        const open = () => {
+          if (occurrence.open) {
+            openKeys.add(key);
+            if (occurrence.children.length === 1) showFile(occurrence, entry);
+          } else openKeys.delete(key);
+        };
+        occurrence.addEventListener('toggle', open);
+        occurrence.open = selectedOccurrence || openKeys.has(key) || (target.id === 'turn-reads' && !selected && index === 0);
+        section.append(occurrence);
+        if (occurrence.open) open();
+      }
+    };
+    section.addEventListener('toggle', () => {
+      if (section.open) {
+        openKeys.add(groupKey);
+        populate();
+      } else openKeys.delete(groupKey);
+    });
+    section.open = selected || openKeys.has(groupKey);
+    list.append(section);
+    if (section.open) populate();
+  }
+  target.append(list);
+}
 function renderContext() {
   slider.value = String(toPosition(min));
   slider.style.setProperty('--p', `${(toPosition(min) / SCALE) * 100}%`);
@@ -585,7 +689,95 @@ function setMode(mode, remember = true) {
 }
 $('m-conv').onclick = () => setMode(answer ? 'mode-split' : 'mode-conv');
 $('m-context').onclick = () => setMode('mode-context');
-setMode(store.get('show-context-mode') === 'conversation' ? 'mode-conv' : 'mode-context', false);
+setMode(DATA.workspaceParent || store.get('show-context-mode') === 'conversation' ? 'mode-conv' : 'mode-context', false);
+
+function focusMessage(item, readFocus = null) {
+  if (!item) return;
+  if (answer) clearAnswer();
+  if (!focusedMessage) conversationScroll = $('conv-pane').scrollTop;
+  focusedMessage = item;
+  conv.querySelector('.focused')?.classList.remove('focused');
+  conv.querySelector(`[data-msg="${item.messageIndex}"]`).classList.add('focused');
+  conv.classList.add('focused-conversation');
+  const target = $('turn-reads');
+  target.hidden = false;
+  target.replaceChildren();
+  const groups = groupSources((readFocus?.readRefs || item.readRefs || []).map(ref => readByRef.get(ref)).filter(Boolean));
+  if (readFocus?.fileRef) {
+    const selectedGroup = groups.findIndex(group => group.entries.some(entry => entry.file.ref === readFocus.fileRef));
+    if (selectedGroup > 0) groups.unshift(...groups.splice(selectedGroup, 1));
+  }
+  const heading = document.createElement('h2');
+  heading.textContent = readFocus ? 'Reads for this message'
+    : groups.length ? 'Reads this turn' : 'No reads recorded for this turn yet';
+  target.append(heading);
+  if (readFocus?.combinedPath) {
+    const tool = item.tools.find(call => call.id === readFocus.toolUseId);
+    const combined = document.createElement('details');
+    combined.className = 'read-linked combined-read';
+    combined.open = true;
+    combined.innerHTML = `<summary title="${esc(readFocus.combinedPath)}">${esc(readFocus.combinedPath.split('/').at(-1))}</summary>
+      <p>Combined tool output</p><pre>${esc(tool.result)}</pre>`;
+    target.append(combined);
+  }
+  sourceList(target, groups, readFocus?.fileRef);
+  $('whole-session').hidden = false;
+  setMode('mode-conv', false);
+  $('conv-pane').scrollTop = 0;
+}
+const initialQuery = new URLSearchParams(location.search);
+let linkedRead = initialQuery.has('read') || DATA.workspaceParent && initialQuery.has('message');
+function focusLinkedRead() {
+  const status = $('read-link-status');
+  const item = DATA.conversation.find(item => item.messageIndex === (DATA.readFocus ?? DATA.messageFocus)?.messageIndex);
+  status.hidden = Boolean(item);
+  if (item) focusMessage(item, DATA.readFocus);
+  else {
+    $('whole-session').hidden = false;
+    setMode('mode-conv', false);
+  }
+}
+conv.addEventListener('click', event => {
+  const button = event.target.closest('[data-view-reads]');
+  if (!button) return;
+  linkedRead = false;
+  focusMessage(DATA.conversation.find(item => item.messageIndex === Number(button.dataset.viewReads)));
+  ($('turn-reads').querySelector('summary') || $('whole-session')).focus();
+});
+$('whole-session').onclick = () => {
+  const query = new URLSearchParams(location.search);
+  if (query.has('read')) {
+    linkedRead = false;
+    query.delete('read');
+    const search = query.size ? `?${query}` : '';
+    if (DATA.agentId) {
+      if (DATA.workspaceParent) location.replace(location.pathname + search);
+      else location.assign(location.pathname + search);
+      return;
+    }
+    $('read-link-status').hidden = true;
+    history.replaceState(null, '', location.pathname + search);
+  } else if (DATA.workspaceParent && query.has('message')) {
+    linkedRead = false;
+    query.delete('message');
+    $('read-link-status').hidden = true;
+    history.replaceState(null, '', location.pathname + '?' + query);
+  }
+  if (answer) closeAnswer();
+  const message = conv.querySelector('.focused');
+  const origin = message?.querySelector('[data-view-reads], .tool > summary');
+  focusedMessage = null;
+  conv.classList.remove('focused-conversation');
+  conv.querySelector('.focused')?.classList.remove('focused');
+  $('turn-reads').hidden = true;
+  $('turn-reads').replaceChildren();
+  $('whole-session').hidden = true;
+  if (location.hash === '#latest') history.replaceState(null, '', location.pathname + location.search);
+  $('conv-pane').scrollTop = conversationScroll;
+  origin?.focus({ preventScroll: true });
+  (origin || message)?.scrollIntoView({ block: 'nearest' });
+};
+if (linkedRead) focusLinkedRead();
 
 const ask = $('ask');
 let pending = null;
@@ -794,7 +986,7 @@ async function runAsk(body, label, question) {
     const response = await fetch('ask', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body)
+      body: JSON.stringify({ ...body, revision: DATA.revision })
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || `Ask failed with status ${response.status}.`);
